@@ -1,0 +1,231 @@
+diff --git a/mesonbuild/modules/sv.py b/mesonbuild/modules/sv.py
+index 0000000..1111111 100644
+--- a/mesonbuild/modules/sv.py
++++ b/mesonbuild/modules/sv.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import os
++import shlex
+ import typing as T
+ 
+ from . import ExtensionModule, ModuleReturnValue, ModuleObject, ModuleInfo
+@@ -85,6 +86,31 @@ class SvModule(ExtensionModule):
+     def _flatten_dep(self, deps: T.Sequence[SvDependency]) -> T.Tuple[T.List[mesonlib.File], T.List[build.IncludeDirs], T.List[str]]:
+         src: T.List[mesonlib.File] = []
+         inc: T.List[build.IncludeDirs] = []
+         defs: T.List[str] = []
+         for d in deps:
+             src += d._sources
+             inc += d._include_dirs
+             defs += d._defines
+         return src, inc, defs
++
++    def _incdir_args(self, state: 'ModuleState', incs: T.Sequence[build.IncludeDirs]) -> T.List[str]:
++        """Best-effort conversion of IncludeDirs to -I args for HDL tools.
++
++        IncludeDirs can map to both source and build paths; to_string_list()
++        is the most robust internal helper if available on this Meson version.
++        """
++        out: T.List[str] = []
++        for inc in incs:
++            # Prefer Meson's own expansion if present.
++            if hasattr(inc, 'to_string_list'):
++                for p in inc.to_string_list(state.environment.source_dir, state.environment.build_dir):
++                    out.append(f'-I{p}')
++            else:
++                # Fallback: raw incdirs (may be relative); still better than nothing.
++                for p in inc.get_incdirs():
++                    out.append(f'-I{p}')
++        return out
++
++    def _abs_src(self, state: 'ModuleState', f: mesonlib.File) -> str:
++        # yosys/verilator are invoked from the build dir; absolute paths are safest.
++        return f.absolute_path(state.environment.source_dir, state.environment.build_dir)
+ 
+     # ---- sv.dependency() ----
+ 
+@@ -122,6 +148,9 @@ class SvModule(ExtensionModule):
+ 
+     class _SimKw(T.TypedDict):
+         backend: str
++        mode: str
+         top: str
+         sources: T.List[T.Union[str, mesonlib.File]]
++        cpp_sources: T.List[T.Union[str, mesonlib.File]]
++        cpp_args: T.List[str]
+         deps: T.List[SvDependency]
+         extra_args: T.List[str]
+         workdir: T.Optional[str]
+@@ -133,16 +162,21 @@ class SvModule(ExtensionModule):
+     @typed_kwargs(
+         'sv.simulate',
+         KwargInfo('backend', str, default='verilator', validator=in_set_validator(_SIM_BACKENDS)),
++        KwargInfo('mode', str, default='lint', validator=in_set_validator({'lint', 'binary'})),
+         KwargInfo('top', str, required=True),
+         KwargInfo('sources', ContainerTypeInfo(list, (str, mesonlib.File)), default=[], listify=True),
++        KwargInfo('cpp_sources', ContainerTypeInfo(list, (str, mesonlib.File)), default=[], listify=True),
++        KwargInfo('cpp_args', ContainerTypeInfo(list, str), default=[], listify=True),
+         KwargInfo('deps', ContainerTypeInfo(list, SvDependency), default=[], listify=True),
+         KwargInfo('extra_args', ContainerTypeInfo(list, str), default=[], listify=True),
+         KwargInfo('workdir', (str, NoneType), default=None),
+         REQUIRED_KW,
+         KwargInfo('name', (str, NoneType), default=None),
+     )
+     def simulate(
+@@ -171,6 +205,7 @@ class SvModule(ExtensionModule):
+         # Collect sources from explicit + deps
+         src_files = self._as_files(state, kwargs['sources'])
++        cpp_files = self._as_files(state, kwargs['cpp_sources'])
+         dep_src, dep_inc, dep_defs = self._flatten_dep(kwargs['deps'])
+         src_files += dep_src
+ 
+-        # Convert include dirs to backend args (best-effort; IncludeDirs may include multiple dirs)
+-        inc_args: T.List[str] = []
+-        for inc in dep_inc:
+-            # IncludeDirs stores source/build paths; we pass both if present.
+-            for p in inc.get_incdirs():
+-                inc_args.append(f'-I{p}')
++        # Convert include dirs to backend args
++        inc_args = self._incdir_args(state, dep_inc)
+ 
+         def_args: T.List[str] = []
+         for d in dep_defs:
+             # Verilator uses +define+ or -D depending on mode; we’ll use -D.
+             def_args.append(f'-D{d}')
+ 
+         if backend == 'verilator':
+             verilator = state.find_program('verilator', required=kwargs['required'])
+             if not verilator.found():
+                 # required=False: return a disabled run target (Meson has no “null target” object;
+                 # we must raise if required; otherwise create an always-failing but named target)
+                 raise mesonlib.MesonException('verilator not found and required=false is not yet supported here')
+ 
+-            # If your Verilator supports --binary, you can upgrade this to a custom_target later.
+-            # For now, we just run Verilator in “lint/elab” mode as a sanity check simulation step.
+-            cmd: T.List[T.Union[str, build.Executable, mesonlib.File]] = []
+-            cmd += verilator.get_command()
+-            cmd += ['--sv', '--lint-only', '--top-module', top]
+-            cmd += inc_args + def_args + list(kwargs['extra_args'])
+-            cmd += src_files
+-
+-            rt_name = kwargs['name'] or (tgt_name + '_sim')
+-            run = build.RunTarget(
+-                rt_name,
+-                cmd,            # (often: a list like ['prog', 'arg1', ...])
+-                [],             # depends
+-                state.subdir,   # <-- required in current signature
+-                state.subproject,
+-                state.environment,
+-                default_env=True,   # or False, depending on what you want
+-            )
+-
+-            return ModuleReturnValue(run, [run])
++            mode = kwargs['mode']
++
++            if mode == 'lint':
++                # Sanity step: lint-only elaboration.
++                cmd: T.List[T.Union[str, build.Executable, mesonlib.File]] = []
++                cmd += verilator.get_command()
++                cmd += ['--sv', '--lint-only', '--top-module', top]
++                cmd += inc_args + def_args + list(kwargs['extra_args'])
++                cmd += src_files
++
++                rt_name = kwargs['name'] or (tgt_name + '_sim')
++                run = build.RunTarget(
++                    rt_name,
++                    cmd,
++                    [],
++                    state.subdir,
++                    state.subproject,
++                    state.environment,
++                    default_env=True,
++                )
++                return ModuleReturnValue(run, [run])
++
++            # mode == 'binary': build a sim executable via Verilator's --cc/--exe/--build flow.
++            #
++            # This keeps everything "inside Verilator" so we don't need to teach Meson how to compile
++            # Verilator's generated C++ (which would require enumerating generated sources).
++            if not cpp_files:
++                raise InvalidArguments('sv.simulate(mode: \'binary\') requires at least one cpp_sources file (e.g. a sim_main.cpp).')
++
++            rt_name = kwargs['name'] or (tgt_name + '_sim')
++            obj_dir = f'{tgt_name}_verilator'
++            exe_name = f'{tgt_name}_sim.exe' if mesonlib.is_windows() else f'{tgt_name}_sim'
++            exe_rel = os.path.join(state.subdir, obj_dir, exe_name)
++
++            # Verilator expects paths as strings; use absolute paths to avoid cwd sensitivity.
++            sv_abs = [self._abs_src(state, f) for f in src_files]
++            cpp_abs = [self._abs_src(state, f) for f in cpp_files]
++
++            # Build step (custom target): produces the executable in <build>/<subdir>/<obj_dir>/<exe_name>
++            #
++            # Notes:
++            # - outputs may contain a subdir component in Meson; if your Meson version rejects that,
++            #   change outputs=[exe_name] and remove --Mdir, and accept the exe in the target's private dir.
++            build_ct = build.CustomTarget(
++                name=tgt_name + '_verilate',
++                subdir=state.subdir,
++                subproject=state.subproject,
++                environment=state.environment,
++                command=verilator.get_command() + [
++                    '--sv',
++                    '--cc',
++                    '--exe',
++                    '--build',
++                    '--top-module', top,
++                    '--Mdir', os.path.join(state.subdir, obj_dir),
++                    '-o', exe_name,
++                ] + inc_args + def_args + list(kwargs['extra_args']) + list(kwargs['cpp_args']) + sv_abs + cpp_abs,
++                sources=src_files + cpp_files,
++                outputs=[os.path.join(obj_dir, exe_name)],
++                build_by_default=True,
++            )
++
++            # Run step (run_target): depends on the build_ct and executes the produced binary.
++            run = build.RunTarget(
++                rt_name,
++                [exe_rel],
++                [build_ct],
++                state.subdir,
++                state.subproject,
++                state.environment,
++                default_env=True,
++            )
++
++            return ModuleReturnValue(run, [build_ct, run])
+ 
+         raise InvalidArguments(f'Unknown simulation backend: {backend}')
+ 
+     # ---- sv.synthesize() ----
+@@ -237,6 +353,7 @@ class SvModule(ExtensionModule):
+         src_files = self._as_files(state, kwargs['sources'])
+         dep_src, dep_inc, dep_defs = self._flatten_dep(kwargs['deps'])
+         src_files += dep_src
+ 
+-        inc_args: T.List[str] = []
+-        for inc in dep_inc:
+-            for p in inc.get_incdirs():
+-                inc_args.append(f'-I{p}')
++        inc_args = self._incdir_args(state, dep_inc)
+ 
+         def_args: T.List[str] = []
+         for d in dep_defs:
+             def_args.append(f'-D{d}')
+@@ -256,12 +373,16 @@ class SvModule(ExtensionModule):
+ 
+             outname = kwargs['output']
+             # Build a small, explicit yosys script in one -p string.
+             # For “basic features”, do not attempt FPGA-specific `synth_xilinx`, etc.
+-            read = 'read_verilog -sv ' + ' '.join(def_args + inc_args) + ' ' + ' '.join([f'"{f.relative_name()}"' for f in src_files])
++            # IMPORTANT: yosys runs from the build dir; use absolute paths for RTL files.
++            # Also, keep -I/-D on read_verilog so includes/ifdefs work.
++            sv_abs = [self._abs_src(state, f) for f in src_files]
++            read = 'read_verilog -sv ' + ' '.join(def_args + inc_args) + ' ' + ' '.join([f'"{p}"' for p in sv_abs])
+             script = '; '.join([
+                 read,
+                 f'synth -top {top}',
+                 f'write_verilog {outname}',
+             ])
+             script += ''.join(['; ' + a for a in kwargs['extra_args']])
