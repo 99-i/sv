@@ -108,29 +108,41 @@ class SvModule(ExtensionModule):
 
         return sv_src, sv_inc, sv_defs, cpp_src, cpp_inc, cpp_cflags, cpp_ldflags
 
-    def _flatten_cpp_deps(
-        self,
-        state: 'ModuleState',
-        deps: T.Sequence[Dependency],
-    ) -> T.Tuple[T.List[mesonlib.File], T.List[build.IncludeDirs], T.List[str], T.List[str]]:
-        src: T.List[mesonlib.File] = []
-        inc: T.List[build.IncludeDirs] = []
-        cflags: T.List[str] = []
-        ldflags: T.List[str] = []
-
-        for dep in deps:
-            dep_sources = dep.get_sources()
-            for source in dep_sources:
+    def _flatten_cpp_deps(self, state, deps):
+        src, inc, cflags, ldflags = [], [], [], []
+        seen: T.Set[int] = set()
+    
+        def visit(dep: Dependency) -> None:
+            if id(dep) in seen:
+                return
+            seen.add(id(dep))
+    
+            # Direct properties (what you already do)
+            for source in dep.get_sources():
                 if isinstance(source, mesonlib.File):
                     src.append(source)
                 elif isinstance(source, str):
-                    src.append(mesonlib.File.from_source_file(state.environment.source_dir, state.subdir, source))
+                    src.append(mesonlib.File.from_source_file(
+                        state.environment.source_dir, state.subdir, source))
                 else:
                     raise InvalidArguments('cpp_dependencies sources must be files or strings; ')
             inc.extend(dep.get_include_dirs())
             cflags.extend(dep.get_compile_args())
             ldflags.extend(dep.get_link_args())
-
+    
+            # --- NEW: recurse into transitive deps for internal deps ---
+            # declare_dependency() returns an InternalDependency, which keeps nested deps
+            # in internal lists (names vary by Meson version).
+            for attr in ('dependencies', 'ext_deps', 'compile_deps'):
+                sub = getattr(dep, attr, None)
+                if sub:
+                    for d in sub:
+                        if isinstance(d, Dependency):
+                            visit(d)
+    
+        for d in deps:
+            visit(d)
+    
         return src, inc, cflags, ldflags
 
     def _incdir_args(self, state: 'ModuleState', incs: T.Sequence[build.IncludeDirs]) -> T.List[str]:
