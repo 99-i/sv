@@ -13,11 +13,7 @@ if T.TYPE_CHECKING:
 
 
 class SvDependency(ModuleObject):
-    """A lightweight bundle of SV/V sources + include dirs + defines.
-
-    This is NOT a Meson 'dependency.Dependency' (C/C++ style),
-    because HDL tools want sources/incs/defines rather than link flags.
-    """
+    """A lightweight bundle of SystemVerilog sources + include dirs + defines."""
 
     def __init__(
         self,
@@ -76,7 +72,6 @@ class SvDependency(ModuleObject):
         for dep in others:
             _add(dep)
 
-        # De-dup while preserving order
         def _dedup(seq: T.List[T.Any]) -> T.List[T.Any]:
             seen: set = set()
             out: T.List[T.Any] = []
@@ -91,3 +86,30 @@ class SvDependency(ModuleObject):
             return out
 
         return SvDependency(_dedup(src), _dedup(inc), _dedup(defs))
+
+
+class VerilogDependency(ModuleObject):
+    """A lightweight bundle of Verilog sources.
+
+    The dependency can point at normal source files and/or generated files.
+    Generated files are tracked via `_generated` build targets while `_sources`
+    stores the paths that should be passed to downstream tools.
+    """
+
+    def __init__(
+        self,
+        sources: T.List[str],
+        generated: T.List[build.CustomTarget],
+    ) -> None:
+        super().__init__()
+        self._sources = sources
+        self._generated = generated
+
+        self.methods.update({
+            'sources': self.sources_method,
+        })
+
+    @noPosargs
+    @noKwargs
+    def sources_method(self, state: 'ModuleState', args: 'TYPE_var', kwargs: 'TYPE_kwargs') -> T.List[str]:
+        return list(self._sources)

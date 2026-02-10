@@ -16,7 +16,7 @@ from ..interpreterbase import (
     typed_pos_args,
 )
 from ..modules import ExtensionModule, ModuleInfo, ModuleReturnValue
-from .dependency import SvDependency
+from .dependency import SvDependency, VerilogDependency
 
 if T.TYPE_CHECKING:
     from typing_extensions import TypedDict
@@ -38,6 +38,7 @@ class SvModule(ExtensionModule):
         super().__init__(interpreter)
         self.methods.update({
             'dependency': self.dependency,
+            'sv2v': self.sv2v,
             'simulate': self.simulate,
             'synthesize': self.synthesize,
         })
@@ -51,15 +52,24 @@ class SvModule(ExtensionModule):
                 out.append(mesonlib.File.from_source_file(state.environment.source_dir, state.subdir, source))
         return out
 
-    def _flatten_dep(self, deps: T.Sequence[SvDependency]) -> T.Tuple[T.List[mesonlib.File], T.List[build.IncludeDirs], T.List[str]]:
-        src: T.List[mesonlib.File] = []
+    def _flatten_dep(
+        self,
+        deps: T.Sequence[T.Union[SvDependency, VerilogDependency]],
+    ) -> T.Tuple[T.List[mesonlib.File], T.List[str], T.List[build.CustomTarget], T.List[build.IncludeDirs], T.List[str]]:
+        sv_src: T.List[mesonlib.File] = []
+        v_src: T.List[str] = []
+        generated: T.List[build.CustomTarget] = []
         inc: T.List[build.IncludeDirs] = []
         defs: T.List[str] = []
         for dep in deps:
-            src += dep._sources
-            inc += dep._include_dirs
-            defs += dep._defines
-        return src, inc, defs
+            if isinstance(dep, SvDependency):
+                sv_src += dep._sources
+                inc += dep._include_dirs
+                defs += dep._defines
+                continue
+            v_src += dep._sources
+            generated += dep._generated
+        return sv_src, v_src, generated, inc, defs
 
     def _flatten_sim_deps(
         self,
@@ -151,6 +161,52 @@ class SvModule(ExtensionModule):
     def dependency(self, state: 'ModuleState', args: 'TYPE_var', kwargs: _DepKw) -> SvDependency:
         src_files = self._as_files(state, kwargs['sources'])
         return SvDependency(src_files, list(kwargs['include_directories']), list(kwargs['defines']))
+
+    class _Sv2vKw(T.TypedDict):
+        dep: SvDependency
+        output: str
+        extra_args: T.List[str]
+        required: bool
+
+    @typed_pos_args('sv.sv2v', str)
+    @typed_kwargs(
+        'sv.sv2v',
+        KwargInfo('dep', SvDependency, required=True),
+        KwargInfo('output', str, default='converted.v'),
+        KwargInfo('extra_args', ContainerTypeInfo(list, str), default=[], listify=True),
+        REQUIRED_KW,
+    )
+    def sv2v(self, state: 'ModuleState', args: T.Tuple[str], kwargs: _Sv2vKw) -> ModuleReturnValue:
+        tgt_name = args[0]
+        dep = kwargs['dep']
+        outname = kwargs['output']
+
+        sv2v_prog = state.find_program('sv2v', required=kwargs['required'])
+        if not sv2v_prog.found():
+            raise mesonlib.MesonException('sv2v not found and required=false is not yet supported here')
+
+        inc_args = self._incdir_args(state, dep._include_dirs)
+        def_args = [f'-D{value}' for value in dep._defines]
+
+        cmd: T.List[T.Union[str, build.Executable, mesonlib.File]] = []
+        cmd += sv2v_prog.get_command()
+        cmd += def_args + inc_args + list(kwargs['extra_args'])
+        cmd += ['-w', '@OUTPUT@', '@INPUT@']
+
+        ct = build.CustomTarget(
+            name=tgt_name,
+            subdir=state.subdir,
+            subproject=state.subproject,
+            environment=state.environment,
+            command=cmd,
+            sources=dep._sources,
+            outputs=[outname],
+            build_by_default=True,
+        )
+
+        out_rel = os.path.join(state.subdir, outname) if state.subdir else outname
+        rtl_dep = VerilogDependency([out_rel], [ct])
+        return ModuleReturnValue(rtl_dep, [ct, rtl_dep])
 
     class _SimKw(T.TypedDict):
         backend: str
@@ -310,7 +366,7 @@ class SvModule(ExtensionModule):
         backend: str
         top: str
         sources: T.List[T.Union[str, mesonlib.File]]
-        deps: T.List[SvDependency]
+        deps: T.List[T.Union[SvDependency, VerilogDependency]]
         extra_args: T.List[str]
         output: str
         required: bool
@@ -323,7 +379,7 @@ class SvModule(ExtensionModule):
         KwargInfo('backend', str, default='yosys', validator=in_set_validator(_SYNTH_BACKENDS)),
         KwargInfo('top', str, required=True),
         KwargInfo('sources', ContainerTypeInfo(list, (str, mesonlib.File)), default=[], listify=True),
-        KwargInfo('deps', ContainerTypeInfo(list, SvDependency), default=[], listify=True),
+        KwargInfo('deps', ContainerTypeInfo(list, (SvDependency, VerilogDependency)), default=[], listify=True),
         KwargInfo('extra_args', ContainerTypeInfo(list, str), default=[], listify=True),
         KwargInfo('output', str, default='netlist.v'),
         REQUIRED_KW,
@@ -335,9 +391,9 @@ class SvModule(ExtensionModule):
         backend = kwargs['backend']
         top = kwargs['top']
 
-        src_files = self._as_files(state, kwargs['sources'])
-        dep_src, dep_inc, dep_defs = self._flatten_dep(kwargs['deps'])
-        src_files += dep_src
+        explicit_src = self._as_files(state, kwargs['sources'])
+        dep_sv_src, dep_v_src, dep_generated, dep_inc, dep_defs = self._flatten_dep(kwargs['deps'])
+        sv_src = explicit_src + dep_sv_src
 
         inc_args = self._incdir_args(state, dep_inc)
         def_args = [f'-D{value}' for value in dep_defs]
@@ -348,13 +404,21 @@ class SvModule(ExtensionModule):
                 raise mesonlib.MesonException('yosys not found and required=false is not yet supported here')
 
             outname = kwargs['output']
-            sv_abs = [self._abs_src(state, source) for source in src_files]
-            read = 'read_verilog -sv ' + ' '.join(def_args + inc_args) + ' ' + ' '.join([f'"{path}"' for path in sv_abs])
-            script = '; '.join([
-                read,
+            sv_abs = [self._abs_src(state, source) for source in sv_src]
+
+            script_steps: T.List[str] = []
+            if sv_abs:
+                script_steps.append('read_verilog -sv ' + ' '.join(def_args + inc_args) + ' ' + ' '.join([f'"{path}"' for path in sv_abs]))
+            if dep_v_src:
+                script_steps.append('read_verilog ' + ' '.join([f'"{path}"' for path in dep_v_src]))
+            if not script_steps:
+                raise InvalidArguments('sv.synthesize() requires at least one RTL source file (SV or Verilog).')
+
+            script_steps += [
                 f'synth -top {top}',
                 f'write_verilog {outname}',
-            ])
+            ]
+            script = '; '.join(script_steps)
             script += ''.join(['; ' + arg for arg in kwargs['extra_args']])
 
             ct = build.CustomTarget(
@@ -363,7 +427,7 @@ class SvModule(ExtensionModule):
                 subproject=state.subproject,
                 environment=state.environment,
                 command=yosys.get_command() + ['-p', script],
-                sources=src_files,
+                sources=sv_src + dep_generated,
                 outputs=[outname],
                 build_by_default=True,
                 install=kwargs['install'],
