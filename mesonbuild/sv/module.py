@@ -17,7 +17,7 @@ from ..interpreterbase import (
     typed_pos_args,
 )
 from ..modules import ExtensionModule, ModuleInfo, ModuleReturnValue
-from .dependency import Bitstream, SvDependency, VerilogDependency
+from .dependency import Bitstream, SvDependency, VerilatorCppDependency, VerilogDependency
 
 if T.TYPE_CHECKING:
     from typing_extensions import TypedDict
@@ -40,9 +40,22 @@ class SvModule(ExtensionModule):
         self.methods.update({
             'dependency': self.dependency,
             'sv2v': self.sv2v,
+            'verilate': self.verilate,
             'simulate': self.simulate,
             'synthesize': self.synthesize,
         })
+
+    def _verilator_root(self, verilator: mesonlib.ExternalProgram) -> str:
+        try:
+            proc, stdout, _ = mesonlib.Popen_safe(verilator.get_command() + ['-V'])
+        except OSError as exc:
+            raise mesonlib.MesonException(f'Failed to query verilator metadata: {exc}')
+        if proc.returncode != 0:
+            raise mesonlib.MesonException('Failed to query verilator metadata (`verilator -V`).')
+        for line in stdout.splitlines():
+            if line.startswith('VERILATOR_ROOT '):
+                return line.split(' ', 1)[1].strip()
+        raise mesonlib.MesonException('Unable to determine VERILATOR_ROOT from `verilator -V`.')
 
     def _as_files(self, state: 'ModuleState', srcs: T.Sequence[T.Union[str, mesonlib.File]]) -> T.List[mesonlib.File]:
         out: T.List[mesonlib.File] = []
@@ -220,6 +233,91 @@ class SvModule(ExtensionModule):
         workdir: T.Optional[str]
         required: bool
         name: T.Optional[str]
+
+    class _VerilateKw(T.TypedDict):
+        top: str
+        sources: T.List[T.Union[str, mesonlib.File]]
+        deps: T.List[SvDependency]
+        extra_args: T.List[str]
+        required: bool
+
+    @typed_pos_args('sv.verilate', str)
+    @typed_kwargs(
+        'sv.verilate',
+        KwargInfo('top', str, required=True),
+        KwargInfo('sources', ContainerTypeInfo(list, (str, mesonlib.File)), default=[], listify=True),
+        KwargInfo('deps', ContainerTypeInfo(list, SvDependency), default=[], listify=True),
+        KwargInfo('extra_args', ContainerTypeInfo(list, str), default=[], listify=True),
+        REQUIRED_KW,
+    )
+    def verilate(self, state: 'ModuleState', args: T.Tuple[str], kwargs: _VerilateKw) -> ModuleReturnValue:
+        tgt_name = args[0]
+        top = kwargs['top']
+
+        src_files = self._as_files(state, kwargs['sources'])
+        dep_src, dep_v_src, dep_generated, dep_inc, dep_defs = self._flatten_dep(kwargs['deps'])
+        if dep_v_src:
+            raise InvalidArguments('sv.verilate() supports SystemVerilog dependencies only.')
+        src_files += dep_src
+        if not src_files:
+            raise InvalidArguments('sv.verilate() requires at least one SystemVerilog source file.')
+
+        inc_args = self._incdir_args(state, dep_inc)
+        def_args = [f'-D{value}' for value in dep_defs]
+
+        verilator = state.find_program('verilator', required=kwargs['required'])
+        if not verilator.found():
+            raise mesonlib.MesonException('verilator not found and required=false is not yet supported here')
+
+        obj_dir = f'{tgt_name}'
+        mdir = os.path.join(state.subdir, obj_dir)
+        sv_abs = [self._abs_src(state, source) for source in src_files]
+
+        verilator_cmd: T.List[T.Union[str, build.Executable, mesonlib.File]] = []
+        verilator_cmd += verilator.get_command()
+        verilator_cmd += [
+            '--sv',
+            '--cc',
+            '--top-module',
+            top,
+            '--Mdir',
+            mdir,
+        ] + inc_args + def_args + list(kwargs['extra_args']) + sv_abs
+
+        all_cpp = os.path.join(obj_dir, f'V{top}__ALL.cpp')
+        gen_ct = build.CustomTarget(
+            name=f'{tgt_name}_verilate',
+            subdir=state.subdir,
+            subproject=state.subproject,
+            environment=state.environment,
+            command=verilator_cmd,
+            sources=src_files + dep_generated,
+            outputs=[all_cpp],
+            build_by_default=True,
+        )
+
+        verilator_root = self._verilator_root(verilator)
+        include_dirs = [
+            mdir,
+            os.path.join(verilator_root, 'include'),
+            os.path.join(verilator_root, 'include', 'vltstd'),
+        ]
+
+        sources: T.List[T.Union[str, mesonlib.File, build.CustomTarget]] = [gen_ct]
+        sources.extend([
+            os.path.join(verilator_root, 'include', 'verilated.cpp'),
+            os.path.join(verilator_root, 'include', 'verilated_dpi.cpp'),
+            os.path.join(verilator_root, 'include', 'verilated_threads.cpp'),
+        ])
+
+        dep = VerilatorCppDependency(
+            sources=sources,
+            include_dirs=include_dirs,
+            compile_args=['-DVERILATOR=1'],
+            link_args=['-pthread', '-latomic'],
+            target=gen_ct,
+        )
+        return ModuleReturnValue(dep, [gen_ct])
 
     @typed_pos_args('sv.simulate', str)
     @typed_kwargs(

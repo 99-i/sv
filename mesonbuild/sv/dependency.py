@@ -137,3 +137,60 @@ class Bitstream(ModuleObject):
     @noKwargs
     def target_method(self, state: 'ModuleState', args: 'TYPE_var', kwargs: 'TYPE_kwargs') -> build.CustomTarget:
         return self._target
+
+
+class VerilatorCppDependency(ModuleObject):
+    """Generated Verilator C++ bundle usable from native Meson C++ targets."""
+
+    def __init__(
+        self,
+        sources: T.List[T.Union[str, mesonlib.File, build.CustomTarget]],
+        include_dirs: T.List[str],
+        compile_args: T.List[str],
+        link_args: T.List[str],
+        target: build.CustomTarget,
+    ) -> None:
+        super().__init__()
+        self._sources = sources
+        self._include_dirs = include_dirs
+        self._compile_args = compile_args
+        self._link_args = link_args
+        self._target = target
+
+        self.methods.update({
+            'sources': self.sources_method,
+            'include_directories': self.include_directories_method,
+            'compile_args': self.compile_args_method,
+            'link_args': self.link_args_method,
+            'target': self.target_method,
+        })
+
+    @noPosargs
+    @noKwargs
+    def sources_method(
+        self,
+        state: 'ModuleState',
+        args: 'TYPE_var',
+        kwargs: 'TYPE_kwargs',
+    ) -> T.List[T.Union[str, mesonlib.File, build.CustomTarget]]:
+        return list(self._sources)
+
+    @noPosargs
+    @noKwargs
+    def include_directories_method(self, state: 'ModuleState', args: 'TYPE_var', kwargs: 'TYPE_kwargs') -> T.List[str]:
+        return list(self._include_dirs)
+
+    @noPosargs
+    @noKwargs
+    def compile_args_method(self, state: 'ModuleState', args: 'TYPE_var', kwargs: 'TYPE_kwargs') -> T.List[str]:
+        return list(self._compile_args)
+
+    @noPosargs
+    @noKwargs
+    def link_args_method(self, state: 'ModuleState', args: 'TYPE_var', kwargs: 'TYPE_kwargs') -> T.List[str]:
+        return list(self._link_args)
+
+    @noPosargs
+    @noKwargs
+    def target_method(self, state: 'ModuleState', args: 'TYPE_var', kwargs: 'TYPE_kwargs') -> build.CustomTarget:
+        return self._target
