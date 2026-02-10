@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import os
-import sys
 import typing as T
 
 from .. import build, mesonlib
@@ -17,7 +16,11 @@ from ..interpreterbase import (
     typed_pos_args,
 )
 from ..modules import ExtensionModule, ModuleInfo, ModuleReturnValue
-from .dependency import Bitstream, SvDependency, VerilogDependency
+from .backends.sim.verilator import simulate as simulate_verilator
+from .backends.synth.vivado import synthesize as synthesize_vivado
+from .backends.synth.yosys import synthesize as synthesize_yosys
+from .dependency import SvDependency, VerilogDependency
+from .tools.sv2v import create_sv2v_target
 
 if T.TYPE_CHECKING:
     from typing_extensions import TypedDict
@@ -191,35 +194,15 @@ class SvModule(ExtensionModule):
     )
     def sv2v(self, state: 'ModuleState', args: T.Tuple[str], kwargs: _Sv2vKw) -> ModuleReturnValue:
         tgt_name = args[0]
-        dep = kwargs['dep']
-        outname = kwargs['output']
-
-        sv2v_prog = state.find_program('sv2v', required=kwargs['required'])
-        if not sv2v_prog.found():
-            raise mesonlib.MesonException('sv2v not found and required=false is not yet supported here')
-
-        inc_args = self._incdir_args(state, dep._include_dirs)
-        def_args = [f'-D{value}' for value in dep._defines]
-
-        cmd: T.List[T.Union[str, build.Executable, mesonlib.File]] = []
-        cmd += sv2v_prog.get_command()
-        cmd += def_args + inc_args + list(kwargs['extra_args'])
-        cmd += ['-w', '@OUTPUT@', '@INPUT@']
-
-        ct = build.CustomTarget(
-            name=tgt_name,
-            subdir=state.subdir,
-            subproject=state.subproject,
-            environment=state.environment,
-            command=cmd,
-            sources=dep._sources,
-            outputs=[outname],
-            build_by_default=True,
+        return create_sv2v_target(
+            self,
+            state,
+            tgt_name,
+            kwargs['dep'],
+            kwargs['output'],
+            kwargs['extra_args'],
+            kwargs['required'],
         )
-
-        out_rel = os.path.join(state.subdir, outname) if state.subdir else outname
-        rtl_dep = VerilogDependency([out_rel], [ct])
-        return ModuleReturnValue(rtl_dep, [ct])
 
     class _SimKw(T.TypedDict):
         backend: str
@@ -267,111 +250,24 @@ class SvModule(ExtensionModule):
         def_args = [f'-D{value}' for value in dep_defs]
 
         if backend == 'verilator':
-            verilator = state.find_program('verilator', required=kwargs['required'])
-            if not verilator.found():
-                raise mesonlib.MesonException('verilator not found and required=false is not yet supported here')
-
-            mode = kwargs['mode']
-            if mode == 'lint':
-                cmd: T.List[T.Union[str, build.Executable, mesonlib.File]] = []
-                cmd += verilator.get_command()
-                cmd += ['--sv', '--lint-only', '--top-module', top]
-                cmd += inc_args + def_args + list(kwargs['extra_args'])
-                cmd += src_files
-
-                rt_name = kwargs['name'] or tgt_name
-                run = build.RunTarget(
-                    rt_name,
-                    cmd,
-                    [],
-                    state.subdir,
-                    state.subproject,
-                    state.environment,
-                    default_env=True,
-                )
-                return ModuleReturnValue(run, [run])
-
-            if not cpp_files:
-                raise InvalidArguments(
-                    "sv.simulate(mode: 'binary') requires at least one C++ source file "
-                    '(C++ sources from deps).'
-                )
-
-            rt_name = kwargs['name'] or tgt_name
-            obj_dir = f'{tgt_name}'
-            exe_name = f'{tgt_name}.exe' if mesonlib.is_windows() else f'{tgt_name}'
-            exe_rel = os.path.join(state.subdir, obj_dir, exe_name)
-
-            sv_abs = [self._abs_src(state, source) for source in src_files]
-            cpp_abs = [self._abs_src(state, source) for source in cpp_files]
-
-            cflags = cpp_dep_cflags + cpp_inc_args
-            ldflags = cpp_dep_ldflags
-            cflag_args = ['-CFLAGS', ' '.join(cflags)] if cflags else []
-            ldflag_args = ['-LDFLAGS', ' '.join(ldflags)] if ldflags else []
-
-            verilator_cmd: T.List[T.Union[str, build.Executable, mesonlib.File]] = []
-            verilator_cmd += verilator.get_command()
-            verilator_cmd += [
-                '--sv',
-                '--cc',
-                '--exe',
-                '--top-module', top,
-                '--Mdir', os.path.join(state.subdir, obj_dir),
-                '-o', exe_name,
-            ] + inc_args + def_args + cflag_args + ldflag_args + list(kwargs['extra_args']) + list(kwargs['cpp_args']) + sv_abs + cpp_abs
-
-            verilated_mk = f'V{top}.mk'
-            gen_ct = build.CustomTarget(
-                name=f'{tgt_name}_verilate',
-                subdir=state.subdir,
-                subproject=state.subproject,
-                environment=state.environment,
-                command=verilator_cmd,
-                sources=src_files + cpp_files,
-                outputs=[os.path.join(obj_dir, verilated_mk)],
-                build_by_default=True,
+            return simulate_verilator(
+                self,
+                state,
+                tgt_name,
+                top,
+                kwargs['mode'],
+                src_files,
+                cpp_files,
+                inc_args,
+                def_args,
+                cpp_inc_args,
+                cpp_dep_cflags,
+                cpp_dep_ldflags,
+                kwargs['extra_args'],
+                kwargs['cpp_args'],
+                kwargs['required'],
+                kwargs['name'] or tgt_name,
             )
-
-            make = state.find_program('make', required=kwargs['required'])
-            if not make.found():
-                raise mesonlib.MesonException('make not found and required=false is not yet supported here')
-
-            make_cmd: T.List[T.Union[str, build.Executable, mesonlib.File]] = []
-            make_cmd += make.get_command()
-            make_cmd += ['-C', os.path.join(state.subdir, obj_dir), '-f', verilated_mk]
-
-            bear = state.find_program('bear', required=False)
-            if bear.found():
-                build_cmd: T.List[T.Union[str, build.Executable, mesonlib.File]] = []
-                build_cmd += bear.get_command()
-                build_cmd += ['--append', '--output', 'compile_commands.json', '--']
-                build_cmd += make_cmd
-            else:
-                build_cmd = make_cmd
-
-            build_ct = build.CustomTarget(
-                name=tgt_name,
-                subdir=state.subdir,
-                subproject=state.subproject,
-                environment=state.environment,
-                command=build_cmd,
-                sources=[gen_ct] + src_files + cpp_files,
-                outputs=[os.path.join(obj_dir, exe_name)],
-                build_by_default=True,
-            )
-
-            run = build.RunTarget(
-                rt_name,
-                [exe_rel],
-                [build_ct],
-                state.subdir,
-                state.subproject,
-                state.environment,
-                default_env=True,
-            )
-
-            return ModuleReturnValue(run, [gen_ct, build_ct, run])
 
         raise InvalidArguments(f'Unknown simulation backend: {backend}')
 
@@ -420,107 +316,43 @@ class SvModule(ExtensionModule):
         def_args = [f'-D{value}' for value in dep_defs]
 
         if backend == 'yosys':
-            yosys = state.find_program('yosys', required=kwargs['required'])
-            if not yosys.found():
-                raise mesonlib.MesonException('yosys not found and required=false is not yet supported here')
-
-            outname = kwargs['output']
-            sv_abs = [self._abs_src(state, source) for source in sv_src]
-
-            script_steps: T.List[str] = []
-            if sv_abs:
-                script_steps.append('read_verilog -sv ' + ' '.join(def_args + inc_args) + ' ' + ' '.join([f'"{path}"' for path in sv_abs]))
-            if dep_v_src:
-                script_steps.append('read_verilog ' + ' '.join([f'"{path}"' for path in dep_v_src]))
-            if not script_steps:
-                raise InvalidArguments('sv.synthesize() requires at least one RTL source file (SV or Verilog).')
-
-            script_steps += [
-                f'synth -top {top}',
-                f'write_verilog {outname}',
-            ]
-            script = '; '.join(script_steps)
-            script += ''.join(['; ' + arg for arg in kwargs['extra_args']])
-
-            ct = build.CustomTarget(
-                name=tgt_name,
-                subdir=state.subdir,
-                subproject=state.subproject,
-                environment=state.environment,
-                command=yosys.get_command() + ['-p', script],
-                sources=sv_src + dep_generated,
-                outputs=[outname],
-                build_by_default=True,
-                install=kwargs['install'],
-                install_dir=kwargs['install_dir'],
+            return synthesize_yosys(
+                state,
+                tgt_name,
+                top,
+                sv_src,
+                dep_v_src,
+                dep_generated,
+                def_args,
+                inc_args,
+                kwargs['output'],
+                kwargs['extra_args'],
+                kwargs['required'],
+                kwargs['install'],
+                kwargs['install_dir'],
+                self._abs_src,
             )
-            return ModuleReturnValue(ct, [ct])
 
         if backend == 'vivado':
-            vivado = state.find_program('vivado', required=kwargs['required'])
-            if not vivado.found():
-                raise mesonlib.MesonException('vivado not found and required=false is not yet supported here')
-            if dep_v_src:
-                raise InvalidArguments("sv.synthesize(backend: 'vivado') currently supports only SystemVerilog input sources.")
-            if not sv_src:
-                raise InvalidArguments("sv.synthesize(backend: 'vivado') requires at least one SystemVerilog source file.")
-            part = kwargs['part']
-            if not part:
-                raise InvalidArguments("sv.synthesize(backend: 'vivado') requires the 'part' keyword argument.")
-
-            outname = kwargs['output']
-            if outname == 'netlist.v':
-                outname = f'{tgt_name}.bit'
-            if not outname.endswith('.bit'):
-                raise InvalidArguments("sv.synthesize(backend: 'vivado') output must end with '.bit'.")
-
-            source_abs = [self._abs_src(state, source) for source in sv_src]
             constraints = self._as_files(state, kwargs['constraints'])
-            xdc_abs = [self._abs_src(state, path) for path in constraints]
-
-            project_name = kwargs['project_name'] or tgt_name
-            project_dir = kwargs['project_dir'] or os.path.join(state.environment.build_dir, state.subdir, f'{tgt_name}_vivado')
-
-            command: T.List[T.Union[str, build.Executable, mesonlib.File]] = [
-                sys.executable,
-                '-m',
-                'mesonbuild.sv.vivado_flow',
-                '--vivado',
-            ] + vivado.get_command() + [
-                '--project-name',
-                project_name,
-                '--project-dir',
-                project_dir,
-                '--part',
-                part,
-                '--top',
+            return synthesize_vivado(
+                state,
+                tgt_name,
                 top,
-                '--out-bit',
-                '@OUTPUT@',
-                '--sources',
-            ] + source_abs
-
-            if xdc_abs:
-                command += ['--xdc'] + xdc_abs
-
-            for arg in kwargs['extra_args']:
-                command += ['--extra-arg', arg]
-
-            ct = build.CustomTarget(
-                name=tgt_name,
-                subdir=state.subdir,
-                subproject=state.subproject,
-                environment=state.environment,
-                command=command,
-                sources=sv_src + constraints + dep_generated,
-                outputs=[outname],
-                build_by_default=True,
-                install=kwargs['install'],
-                install_dir=kwargs['install_dir'],
+                sv_src,
+                dep_v_src,
+                dep_generated,
+                constraints,
+                kwargs['output'],
+                kwargs['part'],
+                kwargs['project_name'],
+                kwargs['project_dir'],
+                kwargs['extra_args'],
+                kwargs['required'],
+                kwargs['install'],
+                kwargs['install_dir'],
+                self._abs_src,
             )
-            bit_rel = os.path.join(state.subdir, outname) if state.subdir else outname
-            bitstream = Bitstream(bit_rel, ct)
-            return ModuleReturnValue(bitstream, [ct])
 
         raise InvalidArguments(f'Unknown synthesis backend: {backend}')
 
