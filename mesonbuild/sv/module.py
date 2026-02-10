@@ -298,9 +298,8 @@ class SvModule(ExtensionModule):
         )
 
         verilator_root = self._verilator_root(verilator)
-        build_mdir = os.path.join(state.environment.build_dir, mdir)
         include_dirs = [
-            build_mdir,
+            mdir,
             os.path.join(verilator_root, 'include'),
             os.path.join(verilator_root, 'include', 'vltstd'),
         ]
