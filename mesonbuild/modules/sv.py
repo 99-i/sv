@@ -386,6 +386,32 @@ class SvModule(ExtensionModule):
             cflag_args = ['-CFLAGS', ' '.join(cflags)] if cflags else []
             ldflag_args = ['-LDFLAGS', ' '.join(ldflags)] if ldflags else []
 
+            verilator_cmd: T.List[T.Union[str, build.Executable, mesonlib.File]] = []
+            verilator_cmd += verilator.get_command()
+            verilator_cmd += [
+                '--sv',
+                '--cc',
+                '--exe',
+                '--build',
+                '--top-module', top,
+                '--Mdir', os.path.join(state.subdir, obj_dir),
+                '-o', exe_name,
+            ] + inc_args + def_args + cflag_args + ldflag_args + list(kwargs['extra_args']) + list(kwargs['cpp_args']) + sv_abs + cpp_abs
+
+            # If Bear is available, run it on Verilator so compile_commands.json records
+            # the actual C++ compiler invocations produced by Verilator's generated makefiles.
+            #
+            # Meson itself may still emit a compile_commands entry for this custom target
+            # command, but Bear appends the real g++/clang++ entries needed by tooling.
+            bear = state.find_program('bear', required=False)
+            if bear.found():
+                build_cmd: T.List[T.Union[str, build.Executable, mesonlib.File]] = []
+                build_cmd += bear.get_command()
+                build_cmd += ['--append', '--output', 'compile_commands.json', '--']
+                build_cmd += verilator_cmd
+            else:
+                build_cmd = verilator_cmd
+
             # Build step (custom target): produces the executable in <build>/<subdir>/<obj_dir>/<exe_name>
             #
             # Notes:
@@ -396,15 +422,7 @@ class SvModule(ExtensionModule):
                 subdir=state.subdir,
                 subproject=state.subproject,
                 environment=state.environment,
-                command=verilator.get_command() + [
-                    '--sv',
-                    '--cc',
-                    '--exe',
-                    '--build',
-                    '--top-module', top,
-                    '--Mdir', os.path.join(state.subdir, obj_dir),
-                    '-o', exe_name,
-                ] + inc_args + def_args + cflag_args + ldflag_args + list(kwargs['extra_args']) + list(kwargs['cpp_args']) + sv_abs + cpp_abs,
+                command=build_cmd,
                 sources=src_files + cpp_files,
                 outputs=[os.path.join(obj_dir, exe_name)],
                 build_by_default=True,
