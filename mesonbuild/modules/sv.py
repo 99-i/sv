@@ -362,10 +362,12 @@ class SvModule(ExtensionModule):
                 )
                 return ModuleReturnValue(run, [run])
 
-            # mode == 'binary': build a sim executable via Verilator's --cc/--exe/--build flow.
+            # mode == 'binary': split simulation into two build stages:
+            #   1) Verilator code-generation (--cc/--exe, no --build)
+            #   2) Native C++ compilation through the generated makefile
             #
-            # This keeps everything "inside Verilator" so we don't need to teach Meson how to compile
-            # Verilator's generated C++ (which would require enumerating generated sources).
+            # This keeps Verilator focused on SV elaboration/codegen and lets us hook
+            # into the C++ build step directly (e.g. through Bear) for richer tooling data.
             if not cpp_files:
                 raise InvalidArguments(
                     'sv.simulate(mode: \'binary\') requires at least one C++ source file '
@@ -392,38 +394,53 @@ class SvModule(ExtensionModule):
                 '--sv',
                 '--cc',
                 '--exe',
-                '--build',
                 '--top-module', top,
                 '--Mdir', os.path.join(state.subdir, obj_dir),
                 '-o', exe_name,
             ] + inc_args + def_args + cflag_args + ldflag_args + list(kwargs['extra_args']) + list(kwargs['cpp_args']) + sv_abs + cpp_abs
 
-            # If Bear is available, run it on Verilator so compile_commands.json records
-            # the actual C++ compiler invocations produced by Verilator's generated makefiles.
-            #
-            # Meson itself may still emit a compile_commands entry for this custom target
-            # command, but Bear appends the real g++/clang++ entries needed by tooling.
+            verilated_mk = f'V{top}.mk'
+
+            # Stage 1: generate Verilated C++ and makefiles.
+            gen_ct = build.CustomTarget(
+                name=f'{tgt_name}_verilate',
+                subdir=state.subdir,
+                subproject=state.subproject,
+                environment=state.environment,
+                command=verilator_cmd,
+                sources=src_files + cpp_files,
+                outputs=[os.path.join(obj_dir, verilated_mk)],
+                build_by_default=True,
+            )
+
+            make = state.find_program('make', required=kwargs['required'])
+            if not make.found():
+                raise mesonlib.MesonException('make not found and required=false is not yet supported here')
+
+            # Stage 2: build native C++ from generated makefiles.
+            make_cmd: T.List[T.Union[str, build.Executable, mesonlib.File]] = []
+            make_cmd += make.get_command()
+            make_cmd += ['-C', os.path.join(state.subdir, obj_dir), '-f', verilated_mk]
+
+            # If Bear is available, run it on the make stage so compile_commands.json records
+            # the actual C++ compiler invocations emitted by Verilator's generated build.
             bear = state.find_program('bear', required=False)
             if bear.found():
                 build_cmd: T.List[T.Union[str, build.Executable, mesonlib.File]] = []
                 build_cmd += bear.get_command()
                 build_cmd += ['--append', '--output', 'compile_commands.json', '--']
-                build_cmd += verilator_cmd
+                build_cmd += make_cmd
             else:
-                build_cmd = verilator_cmd
+                build_cmd = make_cmd
 
-            # Build step (custom target): produces the executable in <build>/<subdir>/<obj_dir>/<exe_name>
-            #
-            # Notes:
-            # - outputs may contain a subdir component in Meson; if your Meson version rejects that,
-            #   change outputs=[exe_name] and remove --Mdir, and accept the exe in the target's private dir.
+            # This stage is modeled as producing the simulation executable.
             build_ct = build.CustomTarget(
                 name=tgt_name,
                 subdir=state.subdir,
                 subproject=state.subproject,
                 environment=state.environment,
                 command=build_cmd,
-                sources=src_files + cpp_files,
+                sources=[gen_ct],
                 outputs=[os.path.join(obj_dir, exe_name)],
                 build_by_default=True,
             )
@@ -439,8 +456,7 @@ class SvModule(ExtensionModule):
                 default_env=True,
             )
 
-            return ModuleReturnValue(run, [build_ct, run])
-
+            return ModuleReturnValue(run, [gen_ct, build_ct, run])
 
         raise InvalidArguments(f'Unknown simulation backend: {backend}')
 
