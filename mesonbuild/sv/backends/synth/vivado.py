@@ -55,8 +55,8 @@ def synthesize(
 
     command: T.List[T.Union[str, build.Executable, mesonlib.File]] = [
         sys.executable,
-        '-m',
-        'mesonbuild.sv.backends.synth.vivado_flow',
+        '-c',
+        'from mesonbuild.sv.backends.synth.vivado_flow import main; raise SystemExit(main())',
         '--vivado',
     ] + vivado.get_command() + [
         '--project-name',
