@@ -344,7 +344,7 @@ class SvModule(ExtensionModule):
                 subproject=state.subproject,
                 environment=state.environment,
                 command=build_cmd,
-                sources=[gen_ct],
+                sources=[gen_ct] + src_files + cpp_files,
                 outputs=[os.path.join(obj_dir, exe_name)],
                 build_by_default=True,
             )
