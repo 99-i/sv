@@ -13,18 +13,23 @@ if T.TYPE_CHECKING:
 
 
 class SvDependency(ModuleObject):
-    """A lightweight bundle of SystemVerilog sources + include dirs + defines."""
+    """A lightweight RTL bundle for SV/Verilog sources + include dirs + defines."""
 
     def __init__(
         self,
-        sources: T.List[mesonlib.File],
+        sources: T.List[T.Union[mesonlib.File, str]],
         include_dirs: T.List[build.IncludeDirs],
         defines: T.List[str],
+        *,
+        is_systemverilog: bool = True,
+        generated: T.Optional[T.List[build.CustomTarget]] = None,
     ) -> None:
         super().__init__()
         self._sources = sources
         self._include_dirs = include_dirs
         self._defines = defines
+        self._is_systemverilog = is_systemverilog
+        self._generated = generated or []
 
         self.methods.update({
             'sources': self.sources_method,
@@ -35,7 +40,7 @@ class SvDependency(ModuleObject):
 
     @noPosargs
     @noKwargs
-    def sources_method(self, state: 'ModuleState', args: 'TYPE_var', kwargs: 'TYPE_kwargs') -> T.List[mesonlib.File]:
+    def sources_method(self, state: 'ModuleState', args: 'TYPE_var', kwargs: 'TYPE_kwargs') -> T.List[T.Union[mesonlib.File, str]]:
         return list(self._sources)
 
     @noPosargs
@@ -59,14 +64,16 @@ class SvDependency(ModuleObject):
         base = args[0]
         others = args[1]
 
-        src: T.List[mesonlib.File] = []
+        src: T.List[T.Union[mesonlib.File, str]] = []
         inc: T.List[build.IncludeDirs] = []
         defs: T.List[str] = []
+        generated: T.List[build.CustomTarget] = []
 
         def _add(dep: 'SvDependency') -> None:
             src.extend(dep._sources)
             inc.extend(dep._include_dirs)
             defs.extend(dep._defines)
+            generated.extend(dep._generated)
 
         _add(base)
         for dep in others:
@@ -85,31 +92,10 @@ class SvDependency(ModuleObject):
                 out.append(item)
             return out
 
-        return SvDependency(_dedup(src), _dedup(inc), _dedup(defs))
-
-
-class VerilogDependency(ModuleObject):
-    """A lightweight bundle of Verilog sources.
-
-    The dependency can point at normal source files and/or generated files.
-    Generated files are tracked via `_generated` build targets while `_sources`
-    stores the paths that should be passed to downstream tools.
-    """
-
-    def __init__(
-        self,
-        sources: T.List[str],
-        generated: T.List[build.CustomTarget],
-    ) -> None:
-        super().__init__()
-        self._sources = sources
-        self._generated = generated
-
-        self.methods.update({
-            'sources': self.sources_method,
-        })
-
-    @noPosargs
-    @noKwargs
-    def sources_method(self, state: 'ModuleState', args: 'TYPE_var', kwargs: 'TYPE_kwargs') -> T.List[str]:
-        return list(self._sources)
+        return SvDependency(
+            _dedup(src),
+            _dedup(inc),
+            _dedup(defs),
+            is_systemverilog=all([base._is_systemverilog] + [dep._is_systemverilog for dep in others]),
+            generated=_dedup(generated),
+        )

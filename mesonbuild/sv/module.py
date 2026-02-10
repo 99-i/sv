@@ -16,7 +16,7 @@ from ..interpreterbase import (
     typed_pos_args,
 )
 from ..modules import ExtensionModule, ModuleInfo, ModuleReturnValue
-from .dependency import SvDependency, VerilogDependency
+from .dependency import SvDependency
 
 if T.TYPE_CHECKING:
     from typing_extensions import TypedDict
@@ -54,7 +54,8 @@ class SvModule(ExtensionModule):
 
     def _flatten_dep(
         self,
-        deps: T.Sequence[T.Union[SvDependency, VerilogDependency]],
+        state: "ModuleState",
+        deps: T.Sequence[SvDependency],
     ) -> T.Tuple[T.List[mesonlib.File], T.List[str], T.List[build.CustomTarget], T.List[build.IncludeDirs], T.List[str]]:
         sv_src: T.List[mesonlib.File] = []
         v_src: T.List[str] = []
@@ -62,13 +63,21 @@ class SvModule(ExtensionModule):
         inc: T.List[build.IncludeDirs] = []
         defs: T.List[str] = []
         for dep in deps:
-            if isinstance(dep, SvDependency):
-                sv_src += dep._sources
+            if dep._is_systemverilog:
+                for source in dep._sources:
+                    if isinstance(source, mesonlib.File):
+                        sv_src.append(source)
+                    else:
+                        sv_src.append(mesonlib.File.from_source_file(state.environment.source_dir, state.subdir, source))
                 inc += dep._include_dirs
                 defs += dep._defines
-                continue
-            v_src += dep._sources
-            generated += dep._generated
+            else:
+                for source in dep._sources:
+                    if isinstance(source, mesonlib.File):
+                        v_src.append(source.relative_name())
+                    else:
+                        v_src.append(source)
+                generated += dep._generated
         return sv_src, v_src, generated, inc, defs
 
     def _flatten_sim_deps(
@@ -94,7 +103,13 @@ class SvModule(ExtensionModule):
 
         for dep in deps:
             if isinstance(dep, SvDependency):
-                sv_src += dep._sources
+                if not dep._is_systemverilog:
+                    raise InvalidArguments('sv.simulate() only accepts SystemVerilog dependencies.')
+                for source in dep._sources:
+                    if isinstance(source, mesonlib.File):
+                        sv_src.append(source)
+                    else:
+                        sv_src.append(mesonlib.File.from_source_file(state.environment.source_dir, state.subdir, source))
                 sv_inc += dep._include_dirs
                 sv_defs += dep._defines
                 continue
@@ -205,7 +220,7 @@ class SvModule(ExtensionModule):
         )
 
         out_rel = os.path.join(state.subdir, outname) if state.subdir else outname
-        rtl_dep = VerilogDependency([out_rel], [ct])
+        rtl_dep = SvDependency([out_rel], [], [], is_systemverilog=False, generated=[ct])
         return ModuleReturnValue(rtl_dep, [ct, rtl_dep])
 
     class _SimKw(T.TypedDict):
@@ -366,7 +381,7 @@ class SvModule(ExtensionModule):
         backend: str
         top: str
         sources: T.List[T.Union[str, mesonlib.File]]
-        deps: T.List[T.Union[SvDependency, VerilogDependency]]
+        deps: T.List[SvDependency]
         extra_args: T.List[str]
         output: str
         required: bool
@@ -379,7 +394,7 @@ class SvModule(ExtensionModule):
         KwargInfo('backend', str, default='yosys', validator=in_set_validator(_SYNTH_BACKENDS)),
         KwargInfo('top', str, required=True),
         KwargInfo('sources', ContainerTypeInfo(list, (str, mesonlib.File)), default=[], listify=True),
-        KwargInfo('deps', ContainerTypeInfo(list, (SvDependency, VerilogDependency)), default=[], listify=True),
+        KwargInfo('deps', ContainerTypeInfo(list, SvDependency), default=[], listify=True),
         KwargInfo('extra_args', ContainerTypeInfo(list, str), default=[], listify=True),
         KwargInfo('output', str, default='netlist.v'),
         REQUIRED_KW,
@@ -392,7 +407,7 @@ class SvModule(ExtensionModule):
         top = kwargs['top']
 
         explicit_src = self._as_files(state, kwargs['sources'])
-        dep_sv_src, dep_v_src, dep_generated, dep_inc, dep_defs = self._flatten_dep(kwargs['deps'])
+        dep_sv_src, dep_v_src, dep_generated, dep_inc, dep_defs = self._flatten_dep(state, kwargs['deps'])
         sv_src = explicit_src + dep_sv_src
 
         inc_args = self._incdir_args(state, dep_inc)
