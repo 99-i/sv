@@ -285,6 +285,7 @@ class SvModule(ExtensionModule):
         ] + inc_args + def_args + list(kwargs['extra_args']) + sv_abs
 
         all_cpp = os.path.join(obj_dir, f'V{top}__ALL.cpp')
+        top_header = os.path.join(obj_dir, f'V{top}.h')
         gen_ct = build.CustomTarget(
             name=f'{tgt_name}_verilate',
             subdir=state.subdir,
@@ -292,13 +293,14 @@ class SvModule(ExtensionModule):
             environment=state.environment,
             command=verilator_cmd,
             sources=src_files + dep_generated,
-            outputs=[all_cpp],
+            outputs=[all_cpp, top_header],
             build_by_default=True,
         )
 
         verilator_root = self._verilator_root(verilator)
+        build_mdir = os.path.join(state.environment.build_dir, mdir)
         include_dirs = [
-            mdir,
+            build_mdir,
             os.path.join(verilator_root, 'include'),
             os.path.join(verilator_root, 'include', 'vltstd'),
         ]
@@ -313,7 +315,7 @@ class SvModule(ExtensionModule):
         dep = VerilatorCppDependency(
             sources=sources,
             include_dirs=include_dirs,
-            compile_args=['-DVERILATOR=1'],
+            compile_args=['-DVERILATOR=1'] + [f'-I{path}' for path in include_dirs],
             link_args=['-pthread', '-latomic'],
             target=gen_ct,
         )
