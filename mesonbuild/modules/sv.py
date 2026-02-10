@@ -24,6 +24,7 @@ import typing as T
 from . import ExtensionModule, ModuleReturnValue, ModuleObject, ModuleInfo
 
 from .. import build, mesonlib
+from ..dependencies import Dependency
 from ..interpreterbase import (
     noPosargs,
     noKwargs,
@@ -167,6 +168,70 @@ class SvModule(ExtensionModule):
             defs += d._defines
         return src, inc, defs
 
+    def _flatten_sim_deps(
+        self,
+        state: 'ModuleState',
+        deps: T.Sequence[T.Union[SvDependency, Dependency]],
+    ) -> T.Tuple[
+        T.List[mesonlib.File],
+        T.List[build.IncludeDirs],
+        T.List[str],
+        T.List[mesonlib.File],
+        T.List[build.IncludeDirs],
+        T.List[str],
+        T.List[str],
+    ]:
+        sv_src: T.List[mesonlib.File] = []
+        sv_inc: T.List[build.IncludeDirs] = []
+        sv_defs: T.List[str] = []
+        cpp_src: T.List[mesonlib.File] = []
+        cpp_inc: T.List[build.IncludeDirs] = []
+        cpp_cflags: T.List[str] = []
+        cpp_ldflags: T.List[str] = []
+
+        for dep in deps:
+            if isinstance(dep, SvDependency):
+                sv_src += dep._sources
+                sv_inc += dep._include_dirs
+                sv_defs += dep._defines
+                continue
+
+            dep_src, dep_inc, dep_cflags, dep_ldflags = self._flatten_cpp_deps(state, [dep])
+            cpp_src += dep_src
+            cpp_inc += dep_inc
+            cpp_cflags += dep_cflags
+            cpp_ldflags += dep_ldflags
+
+        return sv_src, sv_inc, sv_defs, cpp_src, cpp_inc, cpp_cflags, cpp_ldflags
+
+    def _flatten_cpp_deps(
+        self,
+        state: 'ModuleState',
+        deps: T.Sequence[Dependency],
+    ) -> T.Tuple[T.List[mesonlib.File], T.List[build.IncludeDirs], T.List[str], T.List[str]]:
+        src: T.List[mesonlib.File] = []
+        inc: T.List[build.IncludeDirs] = []
+        cflags: T.List[str] = []
+        ldflags: T.List[str] = []
+
+        for dep in deps:
+            dep_sources = dep.get_sources()
+            for s in dep_sources:
+                if isinstance(s, mesonlib.File):
+                    src.append(s)
+                elif isinstance(s, str):
+                    src.append(mesonlib.File.from_source_file(state.environment.source_dir, state.subdir, s))
+                else:
+                    raise InvalidArguments(
+                        'cpp_dependencies sources must be files or strings; '
+                        'add explicit cpp_sources if the dependency does not expose sources'
+                    )
+            inc.extend(dep.get_include_dirs())
+            cflags.extend(dep.get_compile_args())
+            ldflags.extend(dep.get_link_args())
+
+        return src, inc, cflags, ldflags
+
     def _incdir_args(self, state: 'ModuleState', incs: T.Sequence[build.IncludeDirs]) -> T.List[str]:
         """Best-effort conversion of IncludeDirs to -I args for HDL tools.
 
@@ -216,7 +281,7 @@ class SvModule(ExtensionModule):
         sources: T.List[T.Union[str, mesonlib.File]]
         cpp_sources: T.List[T.Union[str, mesonlib.File]]
         cpp_args: T.List[str]
-        deps: T.List[SvDependency]
+        deps: T.List[T.Union[SvDependency, Dependency]]
         extra_args: T.List[str]
         workdir: T.Optional[str]
         required: bool
@@ -231,7 +296,7 @@ class SvModule(ExtensionModule):
         KwargInfo('sources', ContainerTypeInfo(list, (str, mesonlib.File)), default=[], listify=True),
         KwargInfo('cpp_sources', ContainerTypeInfo(list, (str, mesonlib.File)), default=[], listify=True),
         KwargInfo('cpp_args', ContainerTypeInfo(list, str), default=[], listify=True),
-        KwargInfo('deps', ContainerTypeInfo(list, SvDependency), default=[], listify=True),
+        KwargInfo('deps', ContainerTypeInfo(list, (SvDependency, Dependency)), default=[], listify=True),
         KwargInfo('extra_args', ContainerTypeInfo(list, str), default=[], listify=True),
         KwargInfo('workdir', (str, NoneType), default=None),
         REQUIRED_KW,
@@ -255,11 +320,16 @@ class SvModule(ExtensionModule):
         # Collect sources from explicit + deps
         src_files = self._as_files(state, kwargs['sources'])
         cpp_files = self._as_files(state, kwargs['cpp_sources'])
-        dep_src, dep_inc, dep_defs = self._flatten_dep(kwargs['deps'])
+        dep_src, dep_inc, dep_defs, cpp_dep_src, cpp_dep_inc, cpp_dep_cflags, cpp_dep_ldflags = self._flatten_sim_deps(
+            state,
+            kwargs['deps'],
+        )
         src_files += dep_src
+        cpp_files += cpp_dep_src
 
         # Convert include dirs to backend args
         inc_args = self._incdir_args(state, dep_inc)
+        cpp_inc_args = self._incdir_args(state, cpp_dep_inc)
 
         def_args: T.List[str] = []
         for d in dep_defs:
@@ -300,7 +370,10 @@ class SvModule(ExtensionModule):
             # This keeps everything "inside Verilator" so we don't need to teach Meson how to compile
             # Verilator's generated C++ (which would require enumerating generated sources).
             if not cpp_files:
-                raise InvalidArguments('sv.simulate(mode: \'binary\') requires at least one cpp_sources file (e.g. a sim_main.cpp).')
+                raise InvalidArguments(
+                    'sv.simulate(mode: \'binary\') requires at least one C++ source file '
+                    '(cpp_sources or C++ sources from deps).'
+                )
 
             rt_name = kwargs['name'] or (tgt_name + '_sim')
             obj_dir = f'{tgt_name}_verilator'
@@ -310,6 +383,11 @@ class SvModule(ExtensionModule):
             # Verilator expects paths as strings; use absolute paths to avoid cwd sensitivity.
             sv_abs = [self._abs_src(state, f) for f in src_files]
             cpp_abs = [self._abs_src(state, f) for f in cpp_files]
+
+            cflags = cpp_dep_cflags + cpp_inc_args
+            ldflags = cpp_dep_ldflags
+            cflag_args = ['-CFLAGS', ' '.join(cflags)] if cflags else []
+            ldflag_args = ['-LDFLAGS', ' '.join(ldflags)] if ldflags else []
 
             # Build step (custom target): produces the executable in <build>/<subdir>/<obj_dir>/<exe_name>
             #
@@ -329,7 +407,7 @@ class SvModule(ExtensionModule):
                     '--top-module', top,
                     '--Mdir', os.path.join(state.subdir, obj_dir),
                     '-o', exe_name,
-                ] + inc_args + def_args + list(kwargs['extra_args']) + list(kwargs['cpp_args']) + sv_abs + cpp_abs,
+                ] + inc_args + def_args + cflag_args + ldflag_args + list(kwargs['extra_args']) + list(kwargs['cpp_args']) + sv_abs + cpp_abs,
                 sources=src_files + cpp_files,
                 outputs=[os.path.join(obj_dir, exe_name)],
                 build_by_default=True,
