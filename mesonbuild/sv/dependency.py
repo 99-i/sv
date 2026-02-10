@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: Apache-2.0
+from __future__ import annotations
+
+import typing as T
+
+from .. import build, mesonlib
+from ..interpreterbase import noKwargs, noPosargs, typed_pos_args
+from ..modules import ModuleObject
+
+if T.TYPE_CHECKING:
+    from ..interpreterbase import TYPE_kwargs, TYPE_var
+    from ..modules import ModuleState
+
+
+class SvDependency(ModuleObject):
+    """A lightweight bundle of SV/V sources + include dirs + defines.
+
+    This is NOT a Meson 'dependency.Dependency' (C/C++ style),
+    because HDL tools want sources/incs/defines rather than link flags.
+    """
+
+    def __init__(
+        self,
+        sources: T.List[mesonlib.File],
+        include_dirs: T.List[build.IncludeDirs],
+        defines: T.List[str],
+    ) -> None:
+        super().__init__()
+        self._sources = sources
+        self._include_dirs = include_dirs
+        self._defines = defines
+
+        self.methods.update({
+            'sources': self.sources_method,
+            'include_directories': self.include_directories_method,
+            'defines': self.defines_method,
+            'merge': self.merge_method,
+        })
+
+    @noPosargs
+    @noKwargs
+    def sources_method(self, state: 'ModuleState', args: 'TYPE_var', kwargs: 'TYPE_kwargs') -> T.List[mesonlib.File]:
+        return list(self._sources)
+
+    @noPosargs
+    @noKwargs
+    def include_directories_method(self, state: 'ModuleState', args: 'TYPE_var', kwargs: 'TYPE_kwargs') -> T.List[build.IncludeDirs]:
+        return list(self._include_dirs)
+
+    @noPosargs
+    @noKwargs
+    def defines_method(self, state: 'ModuleState', args: 'TYPE_var', kwargs: 'TYPE_kwargs') -> T.List[str]:
+        return list(self._defines)
+
+    @typed_pos_args('sv_dependency.merge', 'SvDependency', varargs='SvDependency', min_varargs=0)
+    @noKwargs
+    def merge_method(
+        self,
+        state: 'ModuleState',
+        args: T.Tuple['SvDependency', T.List['SvDependency']],
+        kwargs: 'TYPE_kwargs',
+    ) -> 'SvDependency':
+        base = args[0]
+        others = args[1]
+
+        src: T.List[mesonlib.File] = []
+        inc: T.List[build.IncludeDirs] = []
+        defs: T.List[str] = []
+
+        def _add(dep: 'SvDependency') -> None:
+            src.extend(dep._sources)
+            inc.extend(dep._include_dirs)
+            defs.extend(dep._defines)
+
+        _add(base)
+        for dep in others:
+            _add(dep)
+
+        # De-dup while preserving order
+        def _dedup(seq: T.List[T.Any]) -> T.List[T.Any]:
+            seen: set = set()
+            out: T.List[T.Any] = []
+            for item in seq:
+                key = item
+                if isinstance(item, mesonlib.File):
+                    key = item.relative_name()
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append(item)
+            return out
+
+        return SvDependency(_dedup(src), _dedup(inc), _dedup(defs))
