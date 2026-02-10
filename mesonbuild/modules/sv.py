@@ -224,7 +224,6 @@ class SvModule(ExtensionModule):
                 else:
                     raise InvalidArguments(
                         'cpp_dependencies sources must be files or strings; '
-                        'add explicit cpp_sources if the dependency does not expose sources'
                     )
             inc.extend(dep.get_include_dirs())
             cflags.extend(dep.get_compile_args())
@@ -279,7 +278,6 @@ class SvModule(ExtensionModule):
         mode: str
         top: str
         sources: T.List[T.Union[str, mesonlib.File]]
-        cpp_sources: T.List[T.Union[str, mesonlib.File]]
         cpp_args: T.List[str]
         deps: T.List[T.Union[SvDependency, Dependency]]
         extra_args: T.List[str]
@@ -294,7 +292,6 @@ class SvModule(ExtensionModule):
         KwargInfo('mode', str, default='binary', validator=in_set_validator({'lint', 'binary'})),
         KwargInfo('top', str, required=True),
         KwargInfo('sources', ContainerTypeInfo(list, (str, mesonlib.File)), default=[], listify=True),
-        KwargInfo('cpp_sources', ContainerTypeInfo(list, (str, mesonlib.File)), default=[], listify=True),
         KwargInfo('cpp_args', ContainerTypeInfo(list, str), default=[], listify=True),
         KwargInfo('deps', ContainerTypeInfo(list, (SvDependency, Dependency)), default=[], listify=True),
         KwargInfo('extra_args', ContainerTypeInfo(list, str), default=[], listify=True),
@@ -319,7 +316,7 @@ class SvModule(ExtensionModule):
 
         # Collect sources from explicit + deps
         src_files = self._as_files(state, kwargs['sources'])
-        cpp_files = self._as_files(state, kwargs['cpp_sources'])
+        cpp_files = []
         dep_src, dep_inc, dep_defs, cpp_dep_src, cpp_dep_inc, cpp_dep_cflags, cpp_dep_ldflags = self._flatten_sim_deps(
             state,
             kwargs['deps'],
@@ -353,7 +350,7 @@ class SvModule(ExtensionModule):
                 cmd += inc_args + def_args + list(kwargs['extra_args'])
                 cmd += src_files
 
-                rt_name = kwargs['name'] or (tgt_name + '_sim')
+                rt_name = kwargs['name'] or tgt_name
                 run = build.RunTarget(
                     rt_name,
                     cmd,
@@ -372,12 +369,12 @@ class SvModule(ExtensionModule):
             if not cpp_files:
                 raise InvalidArguments(
                     'sv.simulate(mode: \'binary\') requires at least one C++ source file '
-                    '(cpp_sources or C++ sources from deps).'
+                    '(C++ sources from deps).'
                 )
 
-            rt_name = kwargs['name'] or (tgt_name + '_sim')
-            obj_dir = f'{tgt_name}_verilator'
-            exe_name = f'{tgt_name}_sim.exe' if mesonlib.is_windows() else f'{tgt_name}_sim'
+            rt_name = kwargs['name'] or tgt_name
+            obj_dir = f'{tgt_name}'
+            exe_name = f'{tgt_name}.exe' if mesonlib.is_windows() else f'{tgt_name}'
             exe_rel = os.path.join(state.subdir, obj_dir, exe_name)
 
             # Verilator expects paths as strings; use absolute paths to avoid cwd sensitivity.
@@ -395,7 +392,7 @@ class SvModule(ExtensionModule):
             # - outputs may contain a subdir component in Meson; if your Meson version rejects that,
             #   change outputs=[exe_name] and remove --Mdir, and accept the exe in the target's private dir.
             build_ct = build.CustomTarget(
-                name=tgt_name + '_verilate',
+                name=tgt_name,
                 subdir=state.subdir,
                 subproject=state.subproject,
                 environment=state.environment,
