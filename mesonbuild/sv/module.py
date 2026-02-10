@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import typing as T
 
 from .. import build, mesonlib
@@ -16,7 +17,7 @@ from ..interpreterbase import (
     typed_pos_args,
 )
 from ..modules import ExtensionModule, ModuleInfo, ModuleReturnValue
-from .dependency import SvDependency, VerilogDependency
+from .dependency import Bitstream, SvDependency, VerilogDependency
 
 if T.TYPE_CHECKING:
     from typing_extensions import TypedDict
@@ -26,7 +27,7 @@ if T.TYPE_CHECKING:
     from ..modules import ModuleState
 
 _SIM_BACKENDS = {'verilator'}
-_SYNTH_BACKENDS = {'yosys'}
+_SYNTH_BACKENDS = {'yosys', 'vivado'}
 
 
 class SvModule(ExtensionModule):
@@ -367,8 +368,12 @@ class SvModule(ExtensionModule):
         top: str
         sources: T.List[T.Union[str, mesonlib.File]]
         deps: T.List[T.Union[SvDependency, VerilogDependency]]
+        constraints: T.List[T.Union[str, mesonlib.File]]
         extra_args: T.List[str]
         output: str
+        part: T.Optional[str]
+        project_name: T.Optional[str]
+        project_dir: T.Optional[str]
         required: bool
         install: bool
         install_dir: T.Optional[str]
@@ -380,8 +385,12 @@ class SvModule(ExtensionModule):
         KwargInfo('top', str, required=True),
         KwargInfo('sources', ContainerTypeInfo(list, (str, mesonlib.File)), default=[], listify=True),
         KwargInfo('deps', ContainerTypeInfo(list, (SvDependency, VerilogDependency)), default=[], listify=True),
+        KwargInfo('constraints', ContainerTypeInfo(list, (str, mesonlib.File)), default=[], listify=True),
         KwargInfo('extra_args', ContainerTypeInfo(list, str), default=[], listify=True),
         KwargInfo('output', str, default='netlist.v'),
+        KwargInfo('part', (str, NoneType), default=None),
+        KwargInfo('project_name', (str, NoneType), default=None),
+        KwargInfo('project_dir', (str, NoneType), default=None),
         REQUIRED_KW,
         KwargInfo('install', bool, default=False),
         INSTALL_DIR_KW,
@@ -434,6 +443,72 @@ class SvModule(ExtensionModule):
                 install_dir=kwargs['install_dir'],
             )
             return ModuleReturnValue(ct, [ct])
+
+        if backend == 'vivado':
+            vivado = state.find_program('vivado', required=kwargs['required'])
+            if not vivado.found():
+                raise mesonlib.MesonException('vivado not found and required=false is not yet supported here')
+            if dep_v_src:
+                raise InvalidArguments("sv.synthesize(backend: 'vivado') currently supports only SystemVerilog input sources.")
+            if not sv_src:
+                raise InvalidArguments("sv.synthesize(backend: 'vivado') requires at least one SystemVerilog source file.")
+            part = kwargs['part']
+            if not part:
+                raise InvalidArguments("sv.synthesize(backend: 'vivado') requires the 'part' keyword argument.")
+
+            outname = kwargs['output']
+            if outname == 'netlist.v':
+                outname = f'{tgt_name}.bit'
+            if not outname.endswith('.bit'):
+                raise InvalidArguments("sv.synthesize(backend: 'vivado') output must end with '.bit'.")
+
+            source_abs = [self._abs_src(state, source) for source in sv_src]
+            constraints = self._as_files(state, kwargs['constraints'])
+            xdc_abs = [self._abs_src(state, path) for path in constraints]
+
+            project_name = kwargs['project_name'] or tgt_name
+            project_dir = kwargs['project_dir'] or os.path.join(state.environment.build_dir, state.subdir, f'{tgt_name}_vivado')
+
+            command: T.List[T.Union[str, build.Executable, mesonlib.File]] = [
+                sys.executable,
+                '-m',
+                'mesonbuild.sv.vivado_flow',
+                '--vivado',
+            ] + vivado.get_command() + [
+                '--project-name',
+                project_name,
+                '--project-dir',
+                project_dir,
+                '--part',
+                part,
+                '--top',
+                top,
+                '--out-bit',
+                '@OUTPUT@',
+                '--sources',
+            ] + source_abs
+
+            if xdc_abs:
+                command += ['--xdc'] + xdc_abs
+
+            for arg in kwargs['extra_args']:
+                command += ['--extra-arg', arg]
+
+            ct = build.CustomTarget(
+                name=tgt_name,
+                subdir=state.subdir,
+                subproject=state.subproject,
+                environment=state.environment,
+                command=command,
+                sources=sv_src + constraints + dep_generated,
+                outputs=[outname],
+                build_by_default=True,
+                install=kwargs['install'],
+                install_dir=kwargs['install_dir'],
+            )
+            bit_rel = os.path.join(state.subdir, outname) if state.subdir else outname
+            bitstream = Bitstream(bit_rel, ct)
+            return ModuleReturnValue(bitstream, [ct])
 
         raise InvalidArguments(f'Unknown synthesis backend: {backend}')
 

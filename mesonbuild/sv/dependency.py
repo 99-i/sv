@@ -113,3 +113,27 @@ class VerilogDependency(ModuleObject):
     @noKwargs
     def sources_method(self, state: 'ModuleState', args: 'TYPE_var', kwargs: 'TYPE_kwargs') -> T.List[str]:
         return list(self._sources)
+
+
+class Bitstream(ModuleObject):
+    """A generated FPGA bitstream artifact."""
+
+    def __init__(self, path: str, target: build.CustomTarget) -> None:
+        super().__init__()
+        self._path = path
+        self._target = target
+
+        self.methods.update({
+            'path': self.path_method,
+            'target': self.target_method,
+        })
+
+    @noPosargs
+    @noKwargs
+    def path_method(self, state: 'ModuleState', args: 'TYPE_var', kwargs: 'TYPE_kwargs') -> str:
+        return self._path
+
+    @noPosargs
+    @noKwargs
+    def target_method(self, state: 'ModuleState', args: 'TYPE_var', kwargs: 'TYPE_kwargs') -> build.CustomTarget:
+        return self._target
