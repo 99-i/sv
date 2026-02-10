@@ -206,7 +206,7 @@ class SvModule(ExtensionModule):
 
         out_rel = os.path.join(state.subdir, outname) if state.subdir else outname
         rtl_dep = VerilogDependency([out_rel], [ct])
-        return ModuleReturnValue(rtl_dep, [ct, rtl_dep])
+        return ModuleReturnValue(rtl_dep, [ct])
 
     class _SimKw(T.TypedDict):
         backend: str
