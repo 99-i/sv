@@ -57,7 +57,9 @@ verilator_simulation = sv.simulate(
 )
 
 
-# yosys synthesis, and there is also vivado synthesis with the ability to specify .xdc constraints, to output a bitstream.
+# yosys synthesis,
+# and there is also vivado synthesis with the ability
+# to specify .xdc constraints, fpga board, and it outputs a bitstream.
 yosys_synthesis = sv.synthesize(
         'yosys_synthesis'
         backend = 'yosys',
@@ -71,4 +73,9 @@ When I run `meson setup <builddir>` and `ninja -C <builddir>`, it will automatic
 
 I haven't implemented being able to have verilator c++ sources as a native meson dependency because the files that verilator produces are impossible to predict, which meson needs.
 
+## Future Goals
 
+- Implement the ability to consume/product encrypted IP cores.
+- Add support for FPGA boards and things instead of having to manually specify?
+- Add support for custom yosys/vivado build scripts (.ys and .tcl)
+- Add support for more tools, e.g. quartus
