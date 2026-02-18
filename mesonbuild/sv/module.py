@@ -16,6 +16,7 @@ from ..interpreterbase import (
     typed_pos_args,
 )
 from ..modules import ExtensionModule, ModuleInfo, ModuleReturnValue
+from .backends.sim.icarus import simulate as simulate_icarus
 from .backends.sim.verilator import simulate as simulate_verilator
 from .backends.synth.vivado import synthesize as synthesize_vivado
 from .backends.synth.yosys import synthesize as synthesize_yosys
@@ -29,7 +30,7 @@ if T.TYPE_CHECKING:
     from ..interpreterbase import TYPE_var
     from ..modules import ModuleState
 
-_SIM_BACKENDS = {'verilator'}
+_SIM_BACKENDS = {'icarus', 'verilator'}
 _SYNTH_BACKENDS = {'yosys', 'vivado'}
 
 
@@ -251,6 +252,26 @@ class SvModule(ExtensionModule):
 
         if backend == 'verilator':
             return simulate_verilator(
+                self,
+                state,
+                tgt_name,
+                top,
+                kwargs['mode'],
+                src_files,
+                cpp_files,
+                inc_args,
+                def_args,
+                cpp_inc_args,
+                cpp_dep_cflags,
+                cpp_dep_ldflags,
+                kwargs['extra_args'],
+                kwargs['cpp_args'],
+                kwargs['required'],
+                kwargs['name'] or tgt_name,
+            )
+
+        if backend == 'icarus':
+            return simulate_icarus(
                 self,
                 state,
                 tgt_name,
