@@ -62,7 +62,7 @@ yosys_synthesis = sv.synthesize(
         'yosys_synthesis'
         backend = 'yosys',
         top = 'cpu',
-        deps = [rtl_dep]
+        deps = [rtl_dep] # can also run sv.sv2v() which outputs a verilog dependency
 )
 
 ```
