@@ -64,7 +64,7 @@ yosys_synthesis = sv.synthesize(
         'yosys_synthesis'
         backend = 'yosys',
         top = 'cpu',
-        deps = [rtl_dep] # can also run sv.sv2v() which outputs a verilog dependency
+        deps = [rtl_dep] # can also run sv.sv2v() which outputs a verilog dependency.
 )
 
 ```
@@ -78,4 +78,4 @@ I haven't implemented being able to have verilator c++ sources as a native meson
 - Implement the ability to consume/product encrypted IP cores.
 - Add support for FPGA boards and things instead of having to manually specify?
 - Add support for custom yosys/vivado build scripts (.ys and .tcl)
-- Add support for more tools, e.g. quartus
+- Add support for more tools, e.g. quartus, svlint, verible
